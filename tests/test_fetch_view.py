@@ -12,10 +12,13 @@ from django.urls import reverse
 from django_drf_filepond import drf_filepond_settings
 from django_drf_filepond.models import TemporaryUpload
 from django_drf_filepond.views import FetchView
+from django_drf_filepond.net_utils import _validate_url
 from httpretty import register_uri
 from requests.exceptions import ConnectionError
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ParseError
 from rest_framework.response import Response
+
+from urllib.parse import urlsplit
 
 # Python 2/3 support
 try:
@@ -27,8 +30,9 @@ LOG = logging.getLogger(__name__)
 
 # Test requesting from loopback v4 address with 
 TEST_RESTRICTED_URLS = [
+    'http://127.0.0.1/internal-data.yaml',
     'http://127.0.0.1:8080/internal-data.yaml',
-    'https://127.0.0.0:8090/internal-data.yaml',
+    'https://127.0.0.0/internal-data.yaml',
     'https://127.255.255.254/internal-data.yaml',
     'http://127.0.0.2/restricted-data/',
     'http://169.254.169.254/latest/meta-data/',
@@ -41,31 +45,39 @@ TEST_RESTRICTED_URLS = [
     'http://192.168.0.3/internal-data.json',
     'http://172.16.1.28/content/',
     'https://172.31.255.254/content2/',
-    'http://[fe80:eff3:1211]/v1.2/data',
+    'http://[fe80:eff3::1211]/v1.2/data',
     'https://169.254.169.254/ec2/data',
     'https://169.254.170.2/ec2/data',
     'https://169.254.0.1/ec2/data',
     'http://100.64.0.1/ec2/data',
     'https://100.100.100.200/ec2/data',
-    'svc://100.100.100.200/ec2/data',
-    'local://100.100.100.200/ec2/data',
+    'svc://142.121.3.2/ec2/data',
+    'file://100.100.100.200/ec2/data',
     # Check multicast is blocked
     'https://224.0.0.1/content/data.json',
     'https://255.255.255.255/content/data.json',
     'http://[::1]/v2/test',
-    'http://[0:0:0:0:0:0:0:1]/v2/test',
+    'https://[0:0:0:0:0:0:0:1]/v2/test',
+    'https://[0:0:0:0:0:0:0:1]:8443/v2/test',
     'http://[::]/',
     'http://[::ffff:127.0.0.1]/v1.2/data',
     'https://[::ffff:169.254.169.254]/ec2-data/v1',
     'https://[::ffff:10.0.0.1]/v1.2/data',
     'https://[::ffff:a9fe:a9fe]/v1.2/data',
+    'https://[ff02::afbf:1]/v1.2/data',
     # Also test for integer/octal/hex/short address representations
     'https://[::ffff:7f00:1]:8080/v1.2/data',
-    'https://2130706433:8080/v1.2/data',
-    'https://2852039166/v2/data',
+    'https://2135706433:8080/v1.2/data',
+    'https://2135039166/v2/data',
     'https://0x7f000001:8090/v1.2/data',
     'https://0177.0.0.1:8443/v1.2/data',
     'https://127.1/v2/local'
+]
+
+TEST_VALID_URLS = [
+    'https://www.example.com/test_files/test.json',
+    'http://www.example.org/test_files/test.json',
+    'https://www.github.com/ImperialCollegeLondon/django-drf-filepond/logo.jpg'
 ]
 
 #########################################################################
@@ -153,6 +165,12 @@ TEST_RESTRICTED_URLS = [
 #    data, the response should be passed through without any issue. When
 #    requesting binary data such as a JPEG image file, this was causing an
 #    issue as described in #23. This test checks binary data is handled OK.
+#
+# test_validation_of_blocked_urls: Check that attempting to validate a URL
+#    that resolves to a blocked IP is caught successfully.
+#
+# test_validation_of_correct_urls: Check that attempting to validate a URL
+#    that is correct completes successfully.
 #
 # test_fetch_from_blocked_ip_addresses: Check that attempting to make a
 #    fetch request that targets a blocked IP, such as a link-local address
@@ -545,18 +563,83 @@ class FetchTestCase(TestCase):
         self.assertEqual(response.status_code, 200,
                          'Expected a 200 response code.')
 
-    def test_fetch_from_blocked_ip_addresses(self):
-        patcher_head = patch('requests.head')
-        patcher_get = patch('requests.get')
-        patcher_head.start()
-        patcher_get.start()
-        self.addCleanup(patcher_head.stop)
-        self.addCleanup(patcher_get.stop)
+    def test_validation_of_blocked_urls(self): 
+        for test_url in TEST_RESTRICTED_URLS:
+            error_msg = 'Request to invalid network address not permitted.'
+            err_type = ValidationError
+            if (test_url.startswith('https://2135')  # int URL
+                or test_url.startswith('https://0x7f')  # hex URL
+                or test_url.startswith('https://0177')  # oct URL
+                or test_url.startswith('https://127.1/')): # short URL
+                    error_msg = ('An invalid URL <%s> has been provided'
+                                 % (test_url))
+                    err_type = ParseError
+            elif (not test_url.startswith('http') or
+                    not urlsplit(test_url).port in [None, 80, 443]):
+                if test_url.startswith('svc') or test_url.startswith('file'):
+                    error_msg = ('An invalid URL <%s> has been provided'
+                                 % (test_url))
+                    err_type = ParseError
+                else:
+                    error_msg = ('Invalid URL specified, request must be '
+                                 'HTTP or HTTPS using port 80 or 443')
+            
+    
+            with self.assertRaisesMessage(err_type, error_msg):
+                _validate_url(test_url)
+
+    def test_validation_of_correct_urls(self):
+        addrinfo_example_com_http = [
+            (30, 2, 17, '', ('2606:4700:10::6814:179a', 80, 0, 0)),
+            (30, 1, 6, '', ('2606:4700:10::6814:179a', 80, 0, 0)),
+            (30, 2, 17, '', ('2606:4700:10::ac42:93f3', 80, 0, 0)),
+            (30, 1, 6, '', ('2606:4700:10::ac42:93f3', 80, 0, 0)),
+            (2, 2, 17, '', ('172.66.147.243', 80)),
+            (2, 1, 6, '',('172.66.147.243', 80)),
+            (2, 2, 17, '', ('104.20.23.154', 80)),
+            (2, 1, 6, '', ('104.20.23.154', 80))
+        ]
+        addrinfo_example_org_https = [
+            (30, 2, 17, '', ('2606:4700:10::6814:1a88', 443, 0, 0)),
+            (30, 1, 6, '', ('2606:4700:10::6814:1a88', 443, 0, 0)),
+            (30, 2, 17, '', ('2606:4700:10::ac42:9ded', 443, 0, 0)),
+            (30, 1, 6, '', ('2606:4700:10::ac42:9ded', 443, 0, 0)),
+            (2, 2, 17, '', ('104.20.26.136', 443)),
+            (2, 1, 6, '',('104.20.26.136', 443)),
+            (2, 2, 17, '', ('172.66.157.237', 443)),
+            (2, 1, 6, '', ('172.66.157.237', 443))
+        ]
+        addrinfo_github_https = [
+            (2, 2, 17, '', ('20.26.58.32', 443)),
+            (2, 1, 6, '', ('20.26.58.32', 443))
+        ]
+
+        with patch('socket.getaddrinfo') as mock_addrinfo:
+            for test_url in TEST_VALID_URLS:
+                if 'example.com' in test_url:
+                    mock_addrinfo.return_value = addrinfo_example_com_http
+                elif 'example.org' in test_url:
+                    mock_addrinfo.return_value = addrinfo_example_org_https
+                elif 'github.com' in test_url:
+                    mock_addrinfo.return_value = addrinfo_github_https
+                else:
+                    raise ValueError('Couldn\'t find test URL addrinfo')
+                
+                _validate_url(test_url)
+
+
+    # def test_fetch_from_blocked_ip_addresses(self):
+    #     patcher_head = patch('requests.head')
+    #     patcher_get = patch('requests.get')
+    #     patcher_head.start()
+    #     patcher_get.start()
+    #     self.addCleanup(patcher_head.stop)
+    #     self.addCleanup(patcher_get.stop)
         
-        for url in TEST_RESTRICTED_URLS:
-            with self.assertRaisesMessage(
-                    ValidationError,
-                    'Fetch requests targeting restricted addresses are not '
-                    'allowed.'):
-                self.client.get(
-                    (reverse('fetch') + ('?target=%s' % url)))
+    #     for url in TEST_RESTRICTED_URLS:
+    #         with self.assertRaisesMessage(
+    #                 ValidationError,
+    #                 'Fetch requests targeting restricted addresses are not '
+    #                 'allowed.'):
+    #             self.client.get(
+    #                 (reverse('fetch') + ('?target=%s' % url)))

@@ -38,7 +38,7 @@ BLOCKED_IP_RANGES = [
     ipaddress.ip_network('fe80::/10'), # v6 link-local
     ipaddress.ip_network('fc00::/7'), # v6 RFC1918 link-local equivalent
     ipaddress.ip_network('fd00::/8'), # v6 RFC1918 link-local equivalent
-    ipaddress.ip_network('ff02::/8'), # v6 multicast link-local
+    ipaddress.ip_network('ff02::/16'), # v6 multicast link-local
     # Also block v4-mapped v6 addresses and similar 6to4/NAT64 or Teredo v6
     ipaddress.ip_network('::ffff:0:0/96'),
     ipaddress.ip_network('64:ff9b::/96'),
@@ -52,7 +52,7 @@ BLOCKED_IP_RANGES = [
 # Validate a provided URL to ensure that it represents a public
 # address and is not pointing to one of a number of blocked networks
 # that may be used for SSRF.
-def _validate_url(self, url):
+def _validate_url(url):
     # Begin by using Django's URL validator to see we've been given
     # a correctly structured URL.
     validator = URLValidator(message=('An invalid URL <%s> has been '
@@ -70,7 +70,7 @@ def _validate_url(self, url):
     port = split_url.port or 0
     if (scheme not in ['http', 'https']) or (port not in [0, 443, 80]):
         raise ValidationError(
-            'Invalid URL specified, request must be HTTP or HTTPS'
+            'Invalid URL specified, request must be HTTP or HTTPS '
             'using port 80 or 443')
 
     addr_info = socket.getaddrinfo(hostname, port)
@@ -79,7 +79,7 @@ def _validate_url(self, url):
     for ip_info in addr_info:
         addr = ip_info[4][0]
         try:
-            resolved_ip = ipaddress.ip_address()
+            resolved_ip = ipaddress.ip_address(addr)
         except socket.gaierror as e:
             LOG.debug('Error looking up requested IP: %s' % (e))
             raise ValidationError(
@@ -87,7 +87,8 @@ def _validate_url(self, url):
         
         # Is this an IPv4-mapped v6 address? If so check the v4 address
         if (isinstance(resolved_ip, ipaddress.IPv6Address) and
-                hasattr(resolved_ip, 'ipv4_mapped')):
+                hasattr(resolved_ip, 'ipv4_mapped') and
+                resolved_ip.ipv4_mapped):
             resolved_ip = resolved_ip.ipv4_mapped
 
         # Do standard checks based on the ipaddress library
@@ -98,7 +99,8 @@ def _validate_url(self, url):
                 or resolved_ip.is_loopback
                 or resolved_ip.is_multicast
                 or resolved_ip.is_reserved
-                or resolved_ip.is_site_local
+                or (isinstance(resolved_ip, ipaddress.IPv6Address) 
+                    and resolved_ip.is_site_local)
                 or resolved_ip.is_unspecified):
             raise ValidationError(
                 'Request to invalid network address not permitted.')
