@@ -13,7 +13,6 @@ import shortuuid
 import django_drf_filepond
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import InMemoryUploadedFile
-from django.core.validators import URLValidator
 from django.http.response import HttpResponse, HttpResponseNotFound, \
     HttpResponseServerError
 from django_drf_filepond.api import get_stored_upload, \
@@ -32,6 +31,8 @@ from rest_framework.views import APIView
 from django_drf_filepond.uploaders import FilepondFileUploader
 from django_drf_filepond.utils import _get_file_id, _get_user,\
     get_local_settings_base_dir
+
+from .net_utils import _validate_url
 
 LOG = logging.getLogger(__name__)
 
@@ -321,12 +322,10 @@ class FetchView(APIView):
         if not target_url:
             raise ParseError('Required query parameter(s) missing.')
 
-        # Use Django's URL validator to see if we've been given a valid URL
-        validator = URLValidator(message=('An invalid URL <%s> has been '
-                                          'provided' % (target_url)))
         try:
-            validator(target_url)
+            _validate_url(target_url)
         except ValidationError as e:
+            LOG.debug('Error validating URL <%s>: %s' % (target_url, str(e)))
             raise ParseError(str(e))
 
         # TODO: SHould we check the headers returned when we request the
@@ -338,8 +337,12 @@ class FetchView(APIView):
         # the new approach of streaming content to a BytesIO object, when
         # stream=True, the connection begins by being opened and only
         # fetching the headers. We could do this check then.
+        # UPDATE: Prevent redirects to ensure that the initial request doesn't
+        # result in a redirect to a disallowed IP in the range of blocked
+        # addresses. In future this could be enabled but would require walking
+        # through all redirection steps and checking validity of addresses.
         try:
-            header = requests.head(target_url, allow_redirects=True)
+            header = requests.head(target_url, allow_redirects=False)
         except ConnectionError as e:
             msg = ('Unable to access the requested remote file headers: %s'
                    % str(e))
@@ -363,7 +366,7 @@ class FetchView(APIView):
         upload_file_name = None
         try:
             with requests.get(target_url,
-                              allow_redirects=True, stream=True) as r:
+                              allow_redirects=False, stream=True) as r:
                 if 'Content-Disposition' in r.headers:
                     cd = r.headers['Content-Disposition']
                     matches = re.findall('filename=(.+)', cd)

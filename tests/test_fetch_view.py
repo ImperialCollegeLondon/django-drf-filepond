@@ -3,6 +3,7 @@ import os
 # Switched to using Message rather than cgi.parse_header for parsing and
 # checking header params since cgi is deprecated and will be removed in py3.13
 from email.message import Message
+from django.core.exceptions import ValidationError
 
 import httpretty
 import requests
@@ -24,6 +25,48 @@ except ImportError:
 
 LOG = logging.getLogger(__name__)
 
+# Test requesting from loopback v4 address with 
+TEST_RESTRICTED_URLS = [
+    'http://127.0.0.1:8080/internal-data.yaml',
+    'https://127.0.0.0:8090/internal-data.yaml',
+    'https://127.255.255.254/internal-data.yaml',
+    'http://127.0.0.2/restricted-data/',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://[fc00:ec2::254]/latest/user-data',
+    'https://[fd00:ec2::254]/latest/user-data',
+    'https://10.0.0.1/private-data.html',
+    'http://10.0.10.12/index.html',
+    'http://10.12.1.1/index.html',
+    'http://192.168.101.23/internal-data.json',
+    'http://192.168.0.3/internal-data.json',
+    'http://172.16.1.28/content/',
+    'https://172.31.255.254/content2/',
+    'http://[fe80:eff3:1211]/v1.2/data',
+    'https://169.254.169.254/ec2/data',
+    'https://169.254.170.2/ec2/data',
+    'https://169.254.0.1/ec2/data',
+    'http://100.64.0.1/ec2/data',
+    'https://100.100.100.200/ec2/data',
+    'svc://100.100.100.200/ec2/data',
+    'local://100.100.100.200/ec2/data',
+    # Check multicast is blocked
+    'https://224.0.0.1/content/data.json',
+    'https://255.255.255.255/content/data.json',
+    'http://[::1]/v2/test',
+    'http://[0:0:0:0:0:0:0:1]/v2/test',
+    'http://[::]/',
+    'http://[::ffff:127.0.0.1]/v1.2/data',
+    'https://[::ffff:169.254.169.254]/ec2-data/v1',
+    'https://[::ffff:10.0.0.1]/v1.2/data',
+    'https://[::ffff:a9fe:a9fe]/v1.2/data',
+    # Also test for integer/octal/hex/short address representations
+    'https://[::ffff:7f00:1]:8080/v1.2/data',
+    'https://2130706433:8080/v1.2/data',
+    'https://2852039166/v2/data',
+    'https://0x7f000001:8090/v1.2/data',
+    'https://0177.0.0.1:8443/v1.2/data',
+    'https://127.1/v2/local'
+]
 
 #########################################################################
 # The fetch endpoint is used when a link for a remote file is provided
@@ -110,6 +153,10 @@ LOG = logging.getLogger(__name__)
 #    data, the response should be passed through without any issue. When
 #    requesting binary data such as a JPEG image file, this was causing an
 #    issue as described in #23. This test checks binary data is handled OK.
+#
+# test_fetch_from_blocked_ip_addresses: Check that attempting to make a
+#    fetch request that targets a blocked IP, such as a link-local address
+#    or a private IP range is blocked.
 #
 class FetchTestCase(TestCase):
 
@@ -497,3 +544,19 @@ class FetchTestCase(TestCase):
                                     ('?target=%s' % test_url)))
         self.assertEqual(response.status_code, 200,
                          'Expected a 200 response code.')
+
+    def test_fetch_from_blocked_ip_addresses(self):
+        patcher_head = patch('requests.head')
+        patcher_get = patch('requests.get')
+        patcher_head.start()
+        patcher_get.start()
+        self.addCleanup(patcher_head.stop)
+        self.addCleanup(patcher_get.stop)
+        
+        for url in TEST_RESTRICTED_URLS:
+            with self.assertRaisesMessage(
+                    ValidationError,
+                    'Fetch requests targeting restricted addresses are not '
+                    'allowed.'):
+                self.client.get(
+                    (reverse('fetch') + ('?target=%s' % url)))
